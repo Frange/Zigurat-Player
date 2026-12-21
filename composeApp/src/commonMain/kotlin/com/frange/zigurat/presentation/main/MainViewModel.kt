@@ -128,14 +128,25 @@ class MainViewModel(
      */
     suspend fun probe(contentId: String): Int? {
         if (isDirectUrl(contentId)) return withContext(Dispatchers.IO) {
-            try {
-                val c = URL(resolveStreamUrl(contentId)).openConnection() as java.net.HttpURLConnection
-                c.connectTimeout = 5000; c.readTimeout = 8000
-                c.setRequestProperty("User-Agent", "Mozilla/5.0")
-                val ok = c.responseCode in 200..299 && c.inputStream.use { it.read(ByteArray(2048)) > 0 }
-                c.disconnect()
-                if (ok) 1 else null
-            } catch (_: Exception) { null }
+            // Web streams often fail on a first try and answer on the next: three tries before judging.
+            // A server that answers with an error is a dead link; no answer at all (network hiccup) says nothing.
+            var answered = false
+            repeat(3) { attempt ->
+                try {
+                    val c = URL(resolveStreamUrl(contentId)).openConnection() as java.net.HttpURLConnection
+                    c.connectTimeout = 6000; c.readTimeout = 10000
+                    c.setRequestProperty("User-Agent", "Mozilla/5.0")
+                    c.setRequestProperty("Accept-Encoding", "identity")
+                    val code = c.responseCode
+                    answered = true
+                    val ok = code in 200..299 && c.inputStream.use { it.read(ByteArray(2048)) > 0 }
+                    c.disconnect()
+                    if (ok) return@withContext 1
+                } catch (_: Exception) {
+                }
+                if (attempt < 2) delay(2500)
+            }
+            if (answered) null else PROBE_UNKNOWN
         }
         // On Android the engine starts on demand, so ask first and judge afterwards
         val info = (engineRepository.getStreamUrl(contentId.trim()) as? Result.Success)?.data

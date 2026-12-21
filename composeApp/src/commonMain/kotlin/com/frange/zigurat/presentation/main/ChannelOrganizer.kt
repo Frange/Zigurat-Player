@@ -31,6 +31,8 @@ object ChannelOrganizer {
         .replace(Regex("\\bla\\s+liga\\b"), "laliga")
         .replace(Regex("\\bliga\\s+de\\b"), "l de")
         .replace(Regex("\\bsports\\b"), "sport")
+        // "La 1 TVE" is "La 1", "Cuatro HD" is "Cuatro": the broadcaster or the quality after the name is noise
+        .replace(Regex("(?<=\\S)\\s+(tve|rtve|hd|fhd|uhd|4k)$"), "")
         .replace(".", "")
         .replace(Regex("\\s+"), " ").trim()
 

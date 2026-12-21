@@ -43,6 +43,7 @@ internal fun formatClock(ms: Long): String {
 fun LiveBar(
     name: String,
     id: String,
+    program: String? = null,
     onCopyId: () -> Unit,
     timeshift: TimeshiftUiState,
     stats: EngineStats,
@@ -132,6 +133,10 @@ fun LiveBar(
                     name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = if (compact) Modifier.weight(1f, fill = false) else Modifier.widthIn(max = 260.dp)
+                )
+                if (program != null) Text(
+                    "· $program", fontSize = 12.sp, maxLines = 1, color = ReplayAmber,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false)
                 )
                 if (!compact) SelectionContainer(Modifier.weight(1f, fill = false)) {
                     Text(id, fontSize = 11.sp, maxLines = 1, color = muted)

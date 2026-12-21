@@ -204,6 +204,19 @@ private fun MainScreenContent(
         var syncStatus by remember { mutableStateOf("") }
         var remoteUpdatedAt by remember { mutableStateOf(initialUi.remoteUpdatedAt) }
         var sidebarWidth by remember { mutableStateOf(initialUi.sidebarWidth.coerceIn(260, 800)) }
+        // Programme guide: loaded from the cache or the internet in the background, matched to channels by name
+        var epg by remember { mutableStateOf(Epg.EMPTY) }
+        var epgNow by remember { mutableLongStateOf(System.currentTimeMillis()) }
+        val epgClock = remember { java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()) }
+        LaunchedEffect(Unit) {
+            // the compact copy of the last guide shows at once; the full guides are then refreshed in the background
+            Epg.loadQuick()?.let { epg = it }
+            while (true) {
+                epg = Epg.load().takeUnless { it.isEmpty } ?: epg
+                repeat(24) { kotlinx.coroutines.delay(30 * 60_000L); epgNow = System.currentTimeMillis() }
+            }
+        }
+        LaunchedEffect(Unit) { while (true) { kotlinx.coroutines.delay(60_000L); epgNow = System.currentTimeMillis() } }
         var castBuffer by remember { mutableStateOf(initialUi.castBufferSeconds.coerceIn(3, 60)) }
         var autoUpdate by remember { mutableStateOf(initialUi.autoUpdate) }
         var autoCheck by remember { mutableStateOf(initialUi.autoCheck) }
@@ -448,6 +461,7 @@ private fun MainScreenContent(
             failureCounted = false
             reconnects = 0
             lostMessage = null
+            PlaybackFlags.lastError = null
             attempt++
             viewModel.playContent(clean)
             val known = library.find { it.id == clean } ?: recents.find { it.id == clean }
@@ -497,28 +511,38 @@ private fun MainScreenContent(
             autoCheckAt = System.currentTimeMillis()
             checkJob = scope.launch {
                 try {
-                    val next = java.util.concurrent.atomic.AtomicInteger(0)
                     val unknown = java.util.concurrent.atomic.AtomicInteger(0)
-                    kotlinx.coroutines.coroutineScope {
-                        repeat(3) {
-                            launch {
-                                while (true) {
-                                    val id = ids.getOrNull(next.getAndIncrement()) ?: break
-                                    // the automatic run never competes with something being watched
-                                    if (!manual) while (viewModel.uiState.value.let { it is MainUiState.Playing || it is MainUiState.Loading }) kotlinx.coroutines.delay(2000)
-                                    val speed = viewModel.probe(id)
-                                    val wasFailed = library.any { it.id == id && it.failures > 0 }
-                                    // Alive is not the same as playable: only really playing a link earns the tick (markVerified)
-                                    when {
-                                        // the engine did not answer: nothing was learnt, so nothing is marked
-                                        speed == PROBE_UNKNOWN -> unknown.incrementAndGet()
-                                        speed != null -> markAlive(id, speed)
-                                        !wasFailed -> markFailed(id)
+                    /** Tests [list] three at a time; returns the links that gave no sign of life. */
+                    suspend fun pass(list: List<String>): List<String> {
+                        val next = java.util.concurrent.atomic.AtomicInteger(0)
+                        val dead = java.util.Collections.synchronizedList(mutableListOf<String>())
+                        kotlinx.coroutines.coroutineScope {
+                            repeat(3) {
+                                launch {
+                                    while (true) {
+                                        val id = list.getOrNull(next.getAndIncrement()) ?: break
+                                        // the automatic run never competes with something being watched
+                                        if (!manual) while (viewModel.uiState.value.let { it is MainUiState.Playing || it is MainUiState.Loading }) kotlinx.coroutines.delay(2000)
+                                        val speed = viewModel.probe(id)
+                                        // Alive is not the same as playable: only really playing a link earns the tick (markVerified)
+                                        when {
+                                            // the engine or the network did not answer: nothing was learnt, so nothing is marked
+                                            speed == PROBE_UNKNOWN -> unknown.incrementAndGet()
+                                            speed != null -> markAlive(id, speed)
+                                            else -> dead += id
+                                        }
+                                        checkDone++
                                     }
-                                    checkDone++
                                 }
                             }
                         }
+                        return dead.toList()
+                    }
+                    // A link only gets its X after failing twice: one bad moment of a source must not condemn it
+                    val suspects = pass(ids)
+                    if (suspects.isNotEmpty()) {
+                        checkTotal += suspects.size
+                        pass(suspects).forEach { id -> if (library.none { it.id == id && it.failures > 0 }) markFailed(id) }
                     }
                     if (manual && unknown.get() > 0) syncStatus = t("check_unknown", unknown.get())
                 } finally { checkJob = null }
@@ -623,7 +647,7 @@ private fun MainScreenContent(
                 // gave up without ever showing video: the link is bad
                 if (!everRendered && !failureCounted) { failureCounted = true; markFailed(currentId) }
                 viewModel.stopPlayback()
-                lostMessage = t("lost_connection")
+                lostMessage = t("lost_connection") + (PlaybackFlags.lastError?.let { "\n\n$it" } ?: "")
                 return
             }
             reconnects++
@@ -771,7 +795,7 @@ private fun MainScreenContent(
                         Text(lostMessage!!, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(24.dp))
                     } else EmptyPlayer()
                     is MainUiState.Loading -> ConnectionOverlay(engineUp, true, elapsedSec, stats, reconnects, onCancel = { reconnects = 0; viewModel.stopPlayback() }, direct = isDirectUrl(currentId))
-                    is MainUiState.Error -> Text(state.error.toUiText(), color = MaterialTheme.colorScheme.error)
+                    is MainUiState.Error -> Text(state.error.toUiText() + (PlaybackFlags.lastError?.let { "\n\n$it" } ?: ""), color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(24.dp))
                     is MainUiState.Playing -> {
                         key(state.streamUrl, bufferSeconds) {
                             LaunchedEffect(Unit) { health = PlayerHealth() }
@@ -906,6 +930,7 @@ private fun MainScreenContent(
                     modifier = m,
                     badge = if (sec != null) "1" else null,
                     name = now?.name ?: "Reproduciendo",
+                    program = (now?.channelName ?: now?.name)?.let { n -> epg.now(n, epgNow)?.let { it.title } },
                     id = currentId,
                     onCopyId = { copy(currentId) },
                     timeshift = timeshift,
@@ -967,6 +992,7 @@ private fun MainScreenContent(
                 tab = tab, onTab = { tab = it },
                 query = query, onQuery = { query = it },
                 canAddSecond = playing,
+                programFor = { name -> epg.now(name, epgNow)?.let { "${it.title}  ·  hasta ${epgClock.format(java.util.Date(it.stop))}" } },
                 onAddSecond = { viewModel.playSecondary(it.id) },
                 pickingSecond = pickingSecond,
                 onPlay = {
@@ -986,6 +1012,12 @@ private fun MainScreenContent(
                     val gone = ids.toSet()
                     if (tab == 1) saveRecents(recents.filter { it.id !in gone })
                     else saveLibrary(library.filter { it.id !in gone })
+                },
+                onDeleteGroup = { name, ids ->
+                    // the group goes away together with everything inside it
+                    val gone = ids.toSet()
+                    saveLibrary(library.filter { it.id !in gone })
+                    deleteGroup(name)
                 },
                 onToggleChannelFavorite = ::toggleChannelFavorite,
                 onMoveLink = { id, refId, after, channel, group ->
@@ -1333,6 +1365,7 @@ internal fun Sidebar(
     tab: Int, onTab: (Int) -> Unit,
     query: String, onQuery: (String) -> Unit,
     canAddSecond: Boolean,
+    programFor: (String) -> String? = { null },
     onAddSecond: (StreamItem) -> Unit,
     onPlay: (StreamItem) -> Unit,
     onPlayQuick: () -> Unit,
@@ -1350,6 +1383,7 @@ internal fun Sidebar(
     onEditChannel: (List<StreamItem>) -> Unit = {},
     onToggleChannelFavorite: (List<StreamItem>) -> Unit = {},
     onDeleteMany: (List<String>) -> Unit = {},
+    onDeleteGroup: (String, List<String>) -> Unit = { _, ids -> onDeleteMany(ids) },
     /** Gather these links under one channel (asks for its name). */
     onMerge: (List<String>) -> Unit = {},
     onRegroup: (List<String>) -> Unit = {},
@@ -1360,6 +1394,8 @@ internal fun Sidebar(
     var selecting by remember { mutableStateOf(false) }
     var selected by remember { mutableStateOf(setOf<String>()) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var deleteChannel by remember { mutableStateOf<Pair<String, List<String>>?>(null) }
+    var deleteGroupAsk by remember { mutableStateOf<Triple<String, Int, List<String>>?>(null) }
     fun toggleIds(ids: List<String>) {
         selected = if (ids.isNotEmpty() && ids.all { it in selected }) selected - ids.toSet() else selected + ids
     }
@@ -1383,8 +1419,8 @@ internal fun Sidebar(
                 if (open) chans.values.forEach { links ->
                     val name = links.first().channelName
                     val ck = "$key|c:${name.lowercase().replace('|', '¦')}"
-                    // a channel with a single link never unfolds: the channel row is the link
-                    val chanOpen = links.size > 1 && (searching || ck in expanded)
+                    // a single-link channel only unfolds when asked to (its arrow); searching unfolds the others
+                    val chanOpen = (links.size > 1 && searching) || ck in expanded
                     add(SidebarRow.Chan(ck, key, name, links, chanOpen))
                     if (chanOpen) links.forEach { add(SidebarRow.Channel("$key|${it.id}", it, true, key)) }
                 }
@@ -1545,6 +1581,24 @@ internal fun Sidebar(
         }
     }
 
+    deleteChannel?.let { (chName, chIds) ->
+        AlertDialog(
+            onDismissRequest = { deleteChannel = null },
+            title = { Text(t("delete_channel")) },
+            text = { Text(t("delete_channel_ask", chName, chIds.size)) },
+            confirmButton = { TextButton(onClick = { onDeleteMany(chIds); deleteChannel = null }) { Text(t("delete_selected"), color = FailRed) } },
+            dismissButton = { TextButton(onClick = { deleteChannel = null }) { Text(t("cancel")) } }
+        )
+    }
+    deleteGroupAsk?.let { (gName, gChannels, gIds) ->
+        AlertDialog(
+            onDismissRequest = { deleteGroupAsk = null },
+            title = { Text(t("delete_group")) },
+            text = { Text(t("delete_group_ask", gName, gChannels, gIds.size)) },
+            confirmButton = { TextButton(onClick = { onDeleteGroup(gName, gIds); deleteGroupAsk = null }) { Text(t("delete_selected"), color = FailRed) } },
+            dismissButton = { TextButton(onClick = { deleteGroupAsk = null }) { Text(t("cancel")) } }
+        )
+    }
     if (confirmDelete) AlertDialog(
         onDismissRequest = { confirmDelete = false },
         title = { Text(t("delete_selected_title", selected.size)) },
@@ -1703,6 +1757,7 @@ internal fun Sidebar(
                                                 DropdownMenuItem(text = { Text(t("move_down")) }, onClick = { gmenu = false; onMoveGroup(row.title, 1) })
                                             }
                                             DropdownMenuItem(text = { Text(t("manage_groups")) }, onClick = { gmenu = false; onManageGroups() })
+                                            DropdownMenuItem(text = { Text(t("delete_group"), color = FailRed) }, onClick = { gmenu = false; deleteGroupAsk = Triple(row.title, row.count, row.linkIds) })
                                         }
                                     }
                                 }
@@ -1710,11 +1765,12 @@ internal fun Sidebar(
                             is SidebarRow.Chan -> {
                                 val ids = row.links.map { it.id }
                                 ChanRow(
-                                    name = row.name, links = row.links, expanded = row.expanded,
+                                    name = row.name, links = row.links, expanded = row.expanded, program = programFor(row.name),
                                     playing = currentId != null && currentId in ids,
                                     selecting = selecting, selected = ids.all { it in selected },
                                     // a channel with a single link plays it straight away; with several it unfolds
                                     onClick = { if (selecting) toggleIds(ids) else if (row.links.size == 1) onPlay(row.links.first()) else onToggleSection(row.key) },
+                                    onToggleLinks = { onToggleSection(row.key) },
                                     onPlayBest = {
                                         if (selecting) toggleIds(ids)
                                         else onPlay(row.links.sortedWith(compareByDescending<StreamItem> { it.verified }.thenBy { it.failures }.thenByDescending { it.speed }).first())
@@ -1723,7 +1779,7 @@ internal fun Sidebar(
                                     // its only link is not listed below, so the channel itself offers "watch as second video"
                                     onAddSecond = row.links.singleOrNull()?.takeIf { canAddSecond && it.id != currentId }?.let { l -> { onAddSecond(l) } },
                                     onEdit = { onEditChannel(row.links) },
-                                    onDelete = { onDeleteMany(ids) }
+                                    onDelete = { deleteChannel = row.name to ids }
                                 )
                             }
                             is SidebarRow.Channel -> ChannelRow(
@@ -1806,7 +1862,9 @@ private fun ChanRow(
     selecting: Boolean, selected: Boolean,
     onClick: () -> Unit, onPlayBest: () -> Unit, onToggleFavorite: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit,
     onLongClick: () -> Unit = {},
-    onAddSecond: (() -> Unit)? = null
+    onAddSecond: (() -> Unit)? = null,
+    program: String? = null,
+    onToggleLinks: () -> Unit = {}
 ) {
     var menu by remember { mutableStateOf(false) }
     val logo = links.firstOrNull { it.logo.isNotBlank() }?.logo.orEmpty()
@@ -1814,10 +1872,12 @@ private fun ChanRow(
     val favorite = links.any { it.isFavorite }
     val verified = links.any { it.verified && it.failures == 0 }
     val allFailed = links.all { it.failures > 0 }
-    Row(
+    Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
             .background(if (playing) Accent.copy(alpha = 0.16f) else Color.Transparent)
-            .clickable(onClick = onClick).padding(start = 6.dp, end = 2.dp, top = 5.dp, bottom = 5.dp),
+            .clickable(onClick = onClick).padding(start = 6.dp, end = 2.dp, top = 5.dp, bottom = 5.dp)
+    ) {
+    Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(9.dp)
     ) {
@@ -1839,13 +1899,14 @@ private fun ChanRow(
                     if (links.size == 1) t("link_one") else t("links_n", links.size),
                     maxLines = 1, fontSize = 10.sp, color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                if (links.size > 1) AppIcons.Chevron(MaterialTheme.colorScheme.onSurfaceVariant, expanded, 9.dp)
             }
         }
         if (!selecting) {
             if (onAddSecond != null) IconTap(onAddSecond) {
                 Box(Modifier.size(22.dp).clip(CircleShape).background(Color.Black), contentAlignment = Alignment.Center) { AppIcons.Plus(Color.White, 13.dp) }
             } else Spacer(Modifier.size(32.dp))
+            // the list of links can always be opened, even with a single link (the row itself plays it)
+            IconTap(onToggleLinks) { AppIcons.Chevron(MaterialTheme.colorScheme.onSurfaceVariant, expanded, 13.dp) }
             IconTap(onPlayBest) { AppIcons.Play(MaterialTheme.colorScheme.onSurfaceVariant, 14.dp) }
             IconTap(onToggleFavorite) {
                 AppIcons.Star(if (favorite) Gold else MaterialTheme.colorScheme.onSurfaceVariant, favorite, 17.dp)
@@ -1854,11 +1915,19 @@ private fun ChanRow(
                 IconTap({ menu = true }) { AppIcons.MoreVert(MaterialTheme.colorScheme.onSurfaceVariant, 16.dp) }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                     DropdownMenuItem(text = { Text(t("play_best")) }, onClick = { menu = false; onPlayBest() })
+                    DropdownMenuItem(text = { Text(t(if (expanded) "hide_links" else "show_links")) }, onClick = { menu = false; onToggleLinks() })
                     DropdownMenuItem(text = { Text(t("edit_menu")) }, onClick = { menu = false; onEdit() })
-                    DropdownMenuItem(text = { Text(t("delete_channel")) }, onClick = { menu = false; onDelete() })
+                    DropdownMenuItem(text = { Text(t("delete_channel"), color = FailRed) }, onClick = { menu = false; onDelete() })
                 }
             }
         }
+    }
+    // What is on now gets its own line across the whole row, so it can actually be read
+    if (program != null) Text(
+        program, maxLines = 1, fontSize = 11.sp, color = Accent.copy(alpha = 0.95f),
+        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+        modifier = Modifier.fillMaxWidth().padding(start = if (selecting) 68.dp else 41.dp, end = 8.dp, top = 1.dp)
+    )
     }
 }
 

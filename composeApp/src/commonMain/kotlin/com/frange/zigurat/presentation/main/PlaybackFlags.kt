@@ -4,4 +4,8 @@ package com.frange.zigurat.presentation.main
 object PlaybackFlags {
     @Volatile
     var playing: Boolean = false
+
+    /** Why the last playback attempt failed (engine or player detail), shown next to the generic message. */
+    @Volatile
+    var lastError: String? = null
 }

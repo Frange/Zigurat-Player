@@ -16,7 +16,10 @@ class AndroidEngineRepository(
         return if (result.isSuccess) {
             Result.Success(result.getOrThrow())
         } else {
-            val errorMessage = result.exceptionOrNull()?.message ?: ""
+            val failure = result.exceptionOrNull()
+            val errorMessage = failure?.message ?: ""
+            com.frange.zigurat.presentation.main.PlaybackFlags.lastError =
+                "${failure?.javaClass?.simpleName.orEmpty()}: ${errorMessage.take(160)}"
 
             val networkError = when {
                 errorMessage.contains("premium", ignoreCase = true) -> NetworkError.Premium

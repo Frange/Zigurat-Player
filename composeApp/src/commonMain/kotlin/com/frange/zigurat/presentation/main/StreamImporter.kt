@@ -53,13 +53,29 @@ object StreamImporter {
                         val o = op as? JsonObject ?: return@forEach
                         val url = str(o, "url")
                         // templated addresses ([DEVICE_ID]...) are filled in when played
-                        if (str(o, "format") == "m3u8" && url.startsWith("http") && name.isNotBlank())
+                        // some options are labelled "stream" but are plain .m3u8 playlists
+                        if ((str(o, "format") == "m3u8" || looksLikeStream(url)) && url.startsWith("http") && name.isNotBlank())
                             out += StreamItem(id = url, name = name, channel = name, group = str(ambit, "name"), logo = str(chan, "logo"))
                     }
                 }
             }
         }
         return out
+    }
+
+    private val URL = Regex("""https?://[^\s"'<>,]+""")
+
+    /** A web address that is a video stream itself (HLS/DASH/TS/MP4 file), not a web page or an embedded player. */
+    internal fun looksLikeStream(url: String): Boolean =
+        url.substringBefore('?').let { it.endsWith(".m3u8") || it.endsWith(".mpd") || it.endsWith(".ts") || it.endsWith(".mp4") } ||
+            url.contains(".m3u8?") || url.contains("/playlist.m3u8")
+
+    /** A readable placeholder name for an address that comes without one: "host · last part". */
+    internal fun nameFromUrl(url: String): String {
+        val host = url.substringAfter("://").substringAfter('@').substringBefore('/').substringBefore(':').removePrefix("www.")
+        val query = url.substringAfter('?', "").substringBefore('&').takeIf { it.isNotBlank() }
+        val tail = url.substringBefore('?').substringAfter("://").substringAfter('/', "").trimEnd('/').substringAfterLast('/').takeIf { it.isNotBlank() }
+        return listOfNotNull(host, query ?: tail).joinToString(" · ")
     }
 
     private fun walk(element: JsonElement): List<StreamItem> = when (element) {
@@ -90,6 +106,9 @@ object StreamImporter {
             ?: listOf("hash", "id").firstNotNullOfOrNull { k ->
                 (obj[k] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
             }
+            ?: listOf("url", "link", "stream", "src", "m3u8").firstNotNullOfOrNull { k ->
+                (obj[k] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { it.startsWith("http") && looksLikeStream(it) }
+            }
             ?: return null
         return StreamItem(
             id = id,
@@ -108,21 +127,36 @@ object StreamImporter {
         val result = mutableListOf<StreamItem>()
         var extName: String? = null
         var extGroup = ""
+        var extLogo = ""
         for (raw in input.lines()) {
             val line = raw.trim()
             if (line.startsWith("#EXTINF", ignoreCase = true)) {
                 extName = line.substringAfterLast(",", "").trim().ifEmpty { null }
                 extGroup = Regex("group-title=\"([^\"]*)\"").find(line)?.groupValues?.get(1).orEmpty()
+                extLogo = Regex("tvg-logo=\"([^\"]*)\"").find(line)?.groupValues?.get(1).orEmpty()
                 continue
             }
-            for (m in HASH.findAll(line)) {
+            if (line.startsWith("#")) continue
+            // web streams: any address that is a stream, or whatever follows an #EXTINF line
+            var rest = line
+            val urls = URL.findAll(line).map { it.value.trimEnd(')', ']', '.', ';') }.filter {
+                !it.startsWith("http") || !Regex("acestream|/ace/").containsMatchIn(it)
+            }.filter { looksLikeStream(it) || (extName != null && it.startsWith("http")) }.toList()
+            for (u in urls) {
+                rest = rest.replace(u, " ")
+                val label = rest.trim(' ', '-', ':', ',', '|', '=', ';', '\t').ifBlank { null }
+                result += StreamItem(id = u, name = extName ?: label ?: nameFromUrl(u), group = extGroup, logo = extLogo)
+                extName = null; extGroup = ""; extLogo = ""
+            }
+            for (m in HASH.findAll(rest)) {
                 val id = m.value.lowercase()
-                val rest = line.replace(Regex("acestream://\\S*|https?://\\S*"), " ")
+                val tail = rest.replace(Regex("acestream://\\S*|https?://\\S*"), " ")
                     .replace(HASH, " ")
                     .trim(' ', '-', ':', ',', '|', '=', ';', '\t')
-                result += StreamItem(id = id, name = extName ?: rest.ifBlank { id }, group = extGroup)
+                result += StreamItem(id = id, name = extName ?: tail.ifBlank { id }, group = extGroup, logo = extLogo)
                 extName = null
                 extGroup = ""
+                extLogo = ""
             }
         }
         return result

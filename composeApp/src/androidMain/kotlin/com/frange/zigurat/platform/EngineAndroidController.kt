@@ -37,10 +37,21 @@ class EngineAndroidController(private val context: Context) {
                     return@withContext Result.failure(Exception("Engine did not start (refused)"))
                 }
 
-                // 2. Consultamos la API HTTP local del motor
+                // 2. HLS session first (enables rewind); if the engine refuses it, the plain MPEG-TS stream,
+                //    the same order the desktop app follows
+                val hls = request(cleanId, "manifest.m3u8")
+                if (hls.isSuccess) hls else request(cleanId, "getstream").let { ts -> if (ts.isSuccess) ts else hls }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error startSession", e)
+                Result.failure(e)
+            }
+        }
+    }
+
+    private fun request(cleanId: String, path: String): Result<StreamInfo> {
+            try {
                 val encodedContentId = URLEncoder.encode(cleanId, "UTF-8")
-                // HLS session: enables rewind (timeshift) through the returned command_url
-                val requestUrl = "http://127.0.0.1:$DEFAULT_PORT/ace/manifest.m3u8" +
+                val requestUrl = "http://127.0.0.1:$DEFAULT_PORT/ace/$path" +
                         "?sid=$SID" +
                         "&product_key=$PRODUCT_KEY" +
                         "&format=json" +
@@ -67,7 +78,7 @@ class EngineAndroidController(private val context: Context) {
                 Log.d(TAG, "Engine response: $responseBody")
 
                 if (responseCode !in 200..299) {
-                    return@withContext Result.failure(
+                    return Result.failure(
                         Exception("Engine HTTP $responseCode: $responseBody")
                     )
                 }
@@ -80,32 +91,30 @@ class EngineAndroidController(private val context: Context) {
                 }
 
                 if (!error.isNullOrBlank()) {
-                    return@withContext Result.failure(Exception("Engine error: $error"))
+                    return Result.failure(Exception("Engine error: $error"))
                 }
 
-                val response = json.optJSONObject("response") ?: return@withContext Result.failure(
+                val response = json.optJSONObject("response") ?: return Result.failure(
                     Exception("Engine no devolvió response")
                 )
 
                 val playbackUrl = response.optString("playback_url", "")
                 if (playbackUrl.isBlank()) {
-                    return@withContext Result.failure(Exception("Engine no devolvió playback_url"))
+                    return Result.failure(Exception("Engine no devolvió playback_url"))
                 }
 
                 Log.d(TAG, "Playback URL: $playbackUrl")
-                Result.success(
+                return Result.success(
                     StreamInfo(
                         playbackUrl = playbackUrl,
                         statUrl = response.optString("stat_url", "").ifBlank { null },
                         commandUrl = response.optString("command_url", "").ifBlank { null }
                     )
                 )
-
             } catch (e: Exception) {
-                Log.e(TAG, "Error startSession", e)
-                Result.failure(e)
+                Log.e(TAG, "Engine request failed: $path", e)
+                return Result.failure(e)
             }
-        }
     }
 
     private suspend fun waitForEngine(timeoutMs: Long = 15_000): Boolean {

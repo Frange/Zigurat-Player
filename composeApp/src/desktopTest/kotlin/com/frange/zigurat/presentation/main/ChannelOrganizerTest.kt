@@ -33,4 +33,24 @@ class ChannelOrganizerTest {
         val r = run("T" to "Antena 3 - Opción 1", "T" to "Antena 3", "T" to "Teledeporte 1080p *", "T" to "Teledeporte")
         assertEquals(listOf("Antena 3", "Antena 3", "Teledeporte", "Teledeporte"), r.map { it.second })
     }
+
+    @Test fun broadcasterAndQualitySuffixAreTheSameChannel() {
+        val r = run(
+            "TDT - Tele" to "La 2 TVE 1080p *", "TDT - Tele" to "La 2 TVE 1080p **", "Generalistas" to "La 2", "Generalistas" to "La 2",
+            "TDT - Tele" to "La 1 TVE", "Generalistas" to "La 1", "Canarias" to "La 1 Canarias", "Generalistas" to "Cuatro HD", "TDT - Tele" to "Cuatro"
+        )
+        assertEquals(listOf("La 2 TVE", "La 2 TVE", "La 2 TVE", "La 2 TVE", "La 1 TVE", "La 1 TVE", "La 1 Canarias", "Cuatro HD", "Cuatro HD"), r.map { it.second })
+        assertEquals(listOf("TDT - Tele", "TDT - Tele", "TDT - Tele", "TDT - Tele", "TDT - Tele", "TDT - Tele", "Canarias", "Generalistas", "Generalistas"), r.map { it.first })
+    }
+
+    @Test fun realLibraryDryRun() {
+        val f = System.getenv("LIB_FILE") ?: return
+        val arr = kotlinx.serialization.json.Json.parseToJsonElement(java.io.File(f).readText()) as kotlinx.serialization.json.JsonArray
+        fun s(o: kotlinx.serialization.json.JsonObject, k: String) = (o[k] as? kotlinx.serialization.json.JsonPrimitive)?.content.orEmpty()
+        val lib = arr.map { val o = it as kotlinx.serialization.json.JsonObject; StreamItem(id = s(o, "id"), name = s(o, "name"), group = s(o, "group"), channel = s(o, "channel")) }
+        val out = ChannelOrganizer.organize(lib).items
+        lib.zip(out).filter { (a, b) -> a.channelName != b.channelName || a.group != b.group }
+            .map { (a, b) -> "${a.channelName} [${a.group}] -> ${b.channelName} [${b.group}]" }.distinct().forEach { println("ORGREAL $it") }
+        println("ORGREAL channels ${lib.channelCount()} -> ${out.channelCount()}")
+    }
 }

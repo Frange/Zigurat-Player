@@ -67,7 +67,17 @@ fun AndroidVideoPlayer(
         val load = androidx.media3.exoplayer.DefaultLoadControl.Builder()
             .setBufferDurationsMs((target * 2).coerceAtLeast(15_000), (target * 4).coerceAtLeast(30_000), (target / 2).coerceAtLeast(1_500), target.coerceAtLeast(3_000))
             .build()
-        ExoPlayer.Builder(context).setLoadControl(load).build()
+        // Web streams: some servers turn away the default player identity or hop between http and https
+        val http = androidx.media3.datasource.DefaultHttpDataSource.Factory()
+            .setUserAgent("Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36")
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(20_000)
+        val sources = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(context)
+            .setDataSourceFactory(androidx.media3.datasource.DefaultDataSource.Factory(context, http))
+        // If the device's main decoder refuses a stream, try the other decoders before giving up
+        val renderers = androidx.media3.exoplayer.DefaultRenderersFactory(context).setEnableDecoderFallback(true)
+        ExoPlayer.Builder(context, renderers).setMediaSourceFactory(sources).setLoadControl(load).build()
     }
 
     DisposableEffect(exo) {
@@ -75,6 +85,8 @@ fun AndroidVideoPlayer(
             override fun onRenderedFirstFrame() { rendered = true; firstFrame() }
             override fun onPlayerError(e: PlaybackException) {
                 error = t("player_error", e.errorCodeName)
+                com.frange.zigurat.presentation.main.PlaybackFlags.lastError =
+                    "${e.errorCodeName}: ${(e.cause?.message ?: e.message ?: "").take(160)}"
                 problem()
             }
 
@@ -88,6 +100,9 @@ fun AndroidVideoPlayer(
         }
         exo.addListener(listener)
         val item = MediaItem.Builder().setUri(url).apply {
+            // Playlists whose address does not end in .m3u8 (the mark sits in the query) would be taken for plain files
+            val path = android.net.Uri.parse(url).path.orEmpty().lowercase()
+            if (!path.endsWith(".m3u8") && url.lowercase().contains("m3u8")) setMimeType(androidx.media3.common.MimeTypes.APPLICATION_M3U8)
             // Play a little behind the live edge so there is always data in front of the playhead
             if (bufferSeconds > 3) setLiveConfiguration(MediaItem.LiveConfiguration.Builder().setTargetOffsetMs(bufferSeconds * 1000L).build())
         }.build()
