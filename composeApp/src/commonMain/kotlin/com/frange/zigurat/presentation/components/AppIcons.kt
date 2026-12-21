@@ -223,6 +223,15 @@ object AppIcons {
     }
 
     @Composable
+    fun Refresh(color: Color, size: Dp = 16.dp) = Canvas(Modifier.size(size)) {
+        val w = this.size.width
+        val sw = w * 0.12f
+        drawArc(color, 40f, 280f, false, Offset(w * 0.15f, w * 0.15f), Size(w * 0.7f, w * 0.7f), style = Stroke(sw, cap = StrokeCap.Round))
+        val p = Path().apply { moveTo(w * 0.78f, w * 0.05f); lineTo(w * 0.86f, w * 0.34f); lineTo(w * 0.58f, w * 0.27f); close() }
+        drawPath(p, color)
+    }
+
+    @Composable
     fun MoreVert(color: Color, size: Dp = 16.dp) = Canvas(Modifier.size(size)) {
         val w = this.size.width
         val h = this.size.height

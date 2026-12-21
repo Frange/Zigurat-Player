@@ -21,6 +21,9 @@ echo "Usando JAVA_HOME=$JAVA_HOME"
 python3 scripts/fetch-engine.py macos || exit 1
 ./gradlew :composeApp:createDistributable
 
+# Firma ad-hoc: sin firma macOS no pide (ni recuerda) el permiso de Red local
+codesign --force --deep -s - "dist/main/app/Zigurat Player.app" 2>&1 | tail -2
+
 echo
 echo "Listo: dist/main/app/Zigurat Player.app"
 [ "$1" = "run" ] && open "dist/main/app/Zigurat Player.app"

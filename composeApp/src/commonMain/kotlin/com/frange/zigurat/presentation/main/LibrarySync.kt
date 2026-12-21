@@ -25,6 +25,15 @@ object LibrarySync {
         return if (u.substringAfter("://").contains("/")) u else "$u/library.json"
     }
 
+    /** Appends the real reason of a failed server call to ~/.zigurat/events.log (the screen only shows a short message). */
+    private fun logFailure(what: String, input: String, e: Throwable) {
+        runCatching {
+            val f = java.io.File(StreamFavoritesManager.appDir, "events.log")
+            if (f.length() > 200_000) f.writeText("")
+            f.appendText("${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss").format(java.util.Date())} server $what ${urlFor(input)} -> ${e.javaClass.name}: ${e.message}\n")
+        }
+    }
+
     /** Downloads the list. Fails (without side effects) when the server is not reachable. */
     suspend fun fetch(input: String): kotlin.Result<String> = withContext(Dispatchers.IO) {
         runCatching {
@@ -38,7 +47,7 @@ object LibrarySync {
             } finally {
                 c.disconnect()
             }
-        }
+        }.onFailure { logFailure("GET", input, it) }
     }
 
     suspend fun push(input: String, json: String): kotlin.Result<Unit> = withContext(Dispatchers.IO) {
@@ -56,7 +65,7 @@ object LibrarySync {
             } finally {
                 c.disconnect()
             }
-        }
+        }.onFailure { logFailure("PUT", input, it) }
     }
 
     /** Group names in the order stored in an exported list (empty if the file has no `groups`). */

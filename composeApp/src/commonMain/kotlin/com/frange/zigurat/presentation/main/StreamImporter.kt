@@ -26,8 +26,41 @@ object StreamImporter {
         val input = text.trim()
         if (input.isEmpty()) return emptyList()
         val fromJson = runCatching { walk(Json.parseToJsonElement(input)) }.getOrDefault(emptyList())
-        val items = fromJson.ifEmpty { parseLoose(input) }
+        val items = fromJson.ifEmpty { eventPage(input) }.ifEmpty { parseLoose(input) }
         return StreamFavoritesManager.mergeDuplicates(items)
+    }
+
+    internal val ANCHOR = Regex("<a\\b[^>]*href=['\"]acestream://([0-9a-fA-F]{40})[^'\"]*['\"][^>]*>(.*?)</a>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+    private val TAGS = Regex("<[^>]+>")
+
+    internal fun plain(html: String) = TAGS.replace(html, " ")
+        .replace("&quot;", "\"").replace("&amp;", "&").replace("&#39;", "'").replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ")
+        .replace(Regex("\\s+"), " ").trim()
+
+    /**
+     * An events page (HTML table, one row per event, links like `<a href='acestream://ID'>Channel --> source</a>`):
+     * the channel is what comes before the arrow; the link is named after the event and the source.
+     */
+    internal fun eventPage(input: String): List<StreamItem> {
+        if (!input.contains("<a", ignoreCase = true) || !input.contains("acestream://", ignoreCase = true)) return emptyList()
+        val out = mutableListOf<StreamItem>()
+        for (row in input.split(Regex("<tr\\b", RegexOption.IGNORE_CASE))) {
+            val anchors = ANCHOR.findAll(row).toList()
+            if (anchors.isEmpty()) continue
+            fun cell(label: String) = Regex("<td[^>]*data-label=['\"]$label['\"][^>]*>(.*?)</td>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                .find(row)?.groupValues?.get(1)?.let { plain(it) }.orEmpty()
+            val hora = cell("Hora")
+            val evento = cell("Evento").ifBlank { cell("Competici[oó]n") }
+            val title = listOf(hora, evento).filter { it.isNotBlank() }.joinToString(" ")
+            for (a in anchors) {
+                val label = plain(a.groupValues[2])
+                val channel = label.substringBefore("-->").trim().ifBlank { label }
+                val source = label.substringAfter("-->", "").trim()
+                val name = listOf(title, source).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { channel }
+                out += StreamItem(id = a.groupValues[1].lowercase(), name = name, channel = channel)
+            }
+        }
+        return out
     }
 
     /** How many entries of [text] repeat a content id already present earlier in it. */

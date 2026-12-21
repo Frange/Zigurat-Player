@@ -9,6 +9,10 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -44,6 +48,12 @@ fun ConnectionOverlay(
 ) {
     val hasPeers = stats.peersCount > 0
     val hasData = stats.downloadedBytes > 0 || stats.downloadSpeedKbps > 0
+    // A channel that is off the air keeps its connection and the old data but nothing new arrives
+    var lastBytes by remember { mutableStateOf(-1L) }
+    var lastChange by remember { mutableStateOf(System.currentTimeMillis()) }
+    if (stats.downloadedBytes != lastBytes || stats.downloadSpeedKbps > 0) { lastBytes = stats.downloadedBytes; lastChange = System.currentTimeMillis() }
+    val staleSec = ((System.currentTimeMillis() - lastChange) / 1000).toInt()
+    val stalled = !direct && hasPeers && hasData && staleSec >= 12
 
     data class Step(val label: String, val done: Boolean, val detail: String = "")
     val engineReady = engineUp && !resolving
@@ -53,8 +63,8 @@ fun ConnectionOverlay(
         Step(t("step_sources"), hasPeers, if (hasPeers) "${stats.peersCount} peers" else if (engineReady) t("step_searching") else ""),
         Step(
             t("step_data"), hasData,
-            if (hasData) "${stats.downloadSpeedKbps} KB/s · ${mb(stats.downloadedBytes)}" else if (hasPeers) "esperando…" else ""
-        ),
+            if (stalled) t("step_no_new_data", staleSec) else if (hasData) "${stats.downloadSpeedKbps} KB/s · ${mb(stats.downloadedBytes)}" else if (hasPeers) "esperando…" else ""
+        ).let { if (stalled) it.copy(done = false) else it },
         Step(t("step_video"), false, if (hasData) t("step_filling") else "")
     )
     val current = steps.indexOfFirst { !it.done }
@@ -66,6 +76,7 @@ fun ConnectionOverlay(
             t("conn_nopeers", elapsedSec)
         engineReady && !hasPeers && elapsedSec >= 20 ->
             t("conn_nopeers_soft", elapsedSec)
+        stalled -> t("conn_stalled")
         hasPeers && !hasData && elapsedSec >= 25 ->
             t("conn_nodata")
         hasData && elapsedSec >= 40 -> t("conn_nostart")

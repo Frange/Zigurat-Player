@@ -69,3 +69,16 @@ class WebLinksImportTest {
         assertEquals(listOf("https://streaming.proceso.info:8888/vision6-web/stream.m3u8"), ids(json))
     }
 }
+
+class EventPageImportTest {
+    @org.junit.Test
+    fun eventsPageGivesChannelsAndLinks() {
+        val html = """<table><tr><td data-label="Hora">15:45</td><td data-label="Evento">Al-Riyadh SC <img src='x.png'> vs Al-Hilal</td>
+            <td data-label="Canales"><div class="popup"><a href='acestream://86262568aa72b956b06ac67b1c310a32248a0e98'>Vamos --> NEW ERA III</a><br>
+            <a href='acestream://e572a5178ff72eed7d1d751a18b4b3419699f370'>Vamos --> New Loop</a></div></td></tr></table>"""
+        val items = StreamImporter.parse(html)
+        kotlin.test.assertEquals(2, items.size)
+        kotlin.test.assertEquals("Vamos", items[0].channel)
+        kotlin.test.assertEquals("15:45 Al-Riyadh SC vs Al-Hilal · NEW ERA III", items[0].name)
+    }
+}

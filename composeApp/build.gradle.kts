@@ -87,8 +87,8 @@ android {
         applicationId = "com.frange.zigurat"
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 29
-        versionName = "0.9.813"
+        versionCode = 30
+        versionName = "0.9.814"
     }
 
     packaging {
@@ -162,6 +162,8 @@ composeExtension.desktop {
                 iconFile.set(project.file("icons/icon.icns"))
                 infoPlist {
                     extraKeysRawXml = """
+                        <key>NSLocalNetworkUsageDescription</key>
+                        <string>Zigurat Player se conecta a tu servidor de la lista, a la televisión y a otros equipos de la red local.</string>
                         <key>CFBundleURLTypes</key>
                         <array>
                             <dict>

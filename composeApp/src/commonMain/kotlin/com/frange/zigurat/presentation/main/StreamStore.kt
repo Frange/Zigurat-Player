@@ -33,7 +33,9 @@ data class UiPrefs(
     val autoCheck: Boolean = true,
     val autoCheckAt: Long = 0,
     /** Asked before uploading the list to the server. */
-    val uploadPassword: String = "mkmk"
+    val uploadPassword: String = "mkmk",
+    /** Web page (events agenda) that fills the "Ciriaco" group; that group is never touched by the server list. */
+    val ciriacoUrl: String = ""
 )
 
 /** Name of the channel a link belongs to. */

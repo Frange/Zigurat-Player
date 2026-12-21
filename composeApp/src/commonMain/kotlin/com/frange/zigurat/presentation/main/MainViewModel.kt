@@ -61,7 +61,7 @@ class MainViewModel(
         if (isDirectUrl(contentId)) { _secondary.value = SecondaryState(contentId, resolveStreamUrl(contentId), loading = false); return }
         _secondary.value = SecondaryState(contentId)
         viewModelScope.launch {
-            val result = engineRepository.getStreamUrl(contentId.trim())
+            val result = engineRepository.getStreamUrl(contentId.trim(), contentId.trim() in plainOnly)
             // Ignore the answer if the user closed or replaced the second channel meanwhile
             if (_secondary.value?.id != contentId || _secondary.value?.loading != true) return@launch
             when (result) {
@@ -82,6 +82,16 @@ class MainViewModel(
     fun seekSecondary(ms: Long) = secondarySession.seekTo(ms)
     fun skipSecondary(ms: Long) = secondarySession.skipBy(ms)
     fun goLiveSecondary() = secondarySession.goLive()
+
+    /** Streams whose HLS playlist the engine never served: they are asked for as plain MPEG-TS from now on (remembered). */
+    private val plainFile get() = java.io.File(StreamFavoritesManager.appDir, "plain-streams.txt")
+    private val plainOnly: MutableSet<String> by lazy { runCatching { plainFile.readLines().filter { it.isNotBlank() }.toMutableSet() }.getOrDefault(mutableSetOf()) }
+
+    fun isPlainOnly(id: String) = id.trim() in plainOnly
+
+    fun usePlainStream(id: String) {
+        if (plainOnly.add(id.trim())) runCatching { plainFile.writeText(plainOnly.joinToString("\n")) }
+    }
 
     fun playContent(contentId: String) {
         if (contentId.isBlank()) return
@@ -110,7 +120,7 @@ class MainViewModel(
                 waited += 500
                 _engineUp.value = engineHealthy()
             }
-            when (val result = engineRepository.getStreamUrl(contentId.trim())) {
+            when (val result = engineRepository.getStreamUrl(contentId.trim(), contentId.trim() in plainOnly)) {
                 is Result.Success -> {
                     val info = result.data
                     _uiState.value = MainUiState.Playing(info.playbackUrl, info.statUrl, info.commandUrl)
@@ -154,7 +164,9 @@ class MainViewModel(
         val client = info.commandUrl?.let { TimeshiftClient(it) }
         try {
             val stat = info.statUrl ?: return PROBE_UNKNOWN
-            // The engine reports "dl" for anything it accepts, so only real data counts: bytes downloaded.
+            // The engine reports "dl" for anything it accepts, and a channel that is off the air still reports the old
+            // data it held: only data that keeps arriving counts (speed, or bytes growing after the first sample).
+            var base = -1.0
             var dataAt = -1
             var best = 0
             var answered = false
@@ -166,7 +178,9 @@ class MainViewModel(
                             .jsonObject["response"] as? JsonObject
                         fun num(k: String) = (r?.get(k) as? JsonPrimitive)?.doubleOrNull ?: 0.0
                         if (r != null) answered = true
-                        if (num("downloaded") > 0) num("speed_down").toInt().coerceAtLeast(1) else -1
+                        val got = num("downloaded")
+                        if (got > 0 && base < 0) base = got
+                        if (got > 0 && (num("speed_down") >= 1 || got - base > 100_000)) num("speed_down").toInt().coerceAtLeast(1) else -1
                     } catch (_: Exception) { -1 }
                 }
                 if (speed >= 0) { if (dataAt < 0) dataAt = i; best = maxOf(best, speed) }

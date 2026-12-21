@@ -5,5 +5,6 @@ import com.frange.zigurat.shared.domain.core.Result
 import com.frange.zigurat.shared.domain.model.StreamInfo
 
 interface EngineRepository {
-    suspend fun getStreamUrl(contentId: String): Result<StreamInfo, NetworkError>
+    /** [preferPlain]: ask for the plain MPEG-TS stream first (for streams whose HLS playlist the engine never serves). */
+    suspend fun getStreamUrl(contentId: String, preferPlain: Boolean = false): Result<StreamInfo, NetworkError>
 }

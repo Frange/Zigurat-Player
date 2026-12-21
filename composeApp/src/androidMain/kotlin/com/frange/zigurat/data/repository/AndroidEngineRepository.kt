@@ -10,8 +10,8 @@ class AndroidEngineRepository(
     private val controller: EngineAndroidController
 ) : EngineRepository {
 
-    override suspend fun getStreamUrl(contentId: String): Result<StreamInfo, NetworkError> {
-        val result = controller.startSession(contentId)
+    override suspend fun getStreamUrl(contentId: String, preferPlain: Boolean): Result<StreamInfo, NetworkError> {
+        val result = controller.startSession(contentId, preferPlain)
 
         return if (result.isSuccess) {
             Result.Success(result.getOrThrow())

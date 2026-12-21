@@ -13,7 +13,7 @@ class EngineRepositoryImpl(
     private val apiClient: EngineApiClient
 ) : EngineRepository {
 
-    override suspend fun getStreamUrl(contentId: String): Result<StreamInfo, NetworkError> {
+    override suspend fun getStreamUrl(contentId: String, preferPlain: Boolean): Result<StreamInfo, NetworkError> {
         val cleanId = contentId
             .trim()
             .replace("acestream://", "")
@@ -26,7 +26,7 @@ class EngineRepositoryImpl(
 
         return try {
             // HLS first (enables rewind); fall back to the plain MPEG-TS stream.
-            val hls = try {
+            val hls = if (preferPlain) null else try {
                 apiClient.getManifest(cleanId).response
             } catch (e: TimeoutCancellationException) {
                 throw e

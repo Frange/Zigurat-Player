@@ -54,6 +54,11 @@ fun SettingsScreen(
     onAutoCheck: (Boolean) -> Unit = {},
     uploadPassword: String = "mkmk",
     onUploadPassword: (String) -> Unit = {},
+    ciriacoUrl: String = "",
+    onCiriacoUrl: (String) -> Unit = {},
+    ciriacoStatus: String = "",
+    ciriacoBusy: Boolean = false,
+    onCiriacoUpdate: () -> Unit = {},
     onBack: () -> Unit
 ) {
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
@@ -205,6 +210,13 @@ fun SettingsScreen(
                         }
                         if (remoteUpdatedAt > 0) Text(t("server_list_date", LibrarySync.formatDate(remoteUpdatedAt)), fontSize = 12.sp, color = muted)
                         if (status.isNotBlank()) Text(status, fontSize = 12.sp, color = if (status.startsWith("✕")) MaterialTheme.colorScheme.error else muted)
+                    }
+                    card {
+                        title("Ciriaco")
+                        Text(t("ciriaco_help"), fontSize = 12.sp, color = muted)
+                        CompactField(ciriacoUrl, onCiriacoUrl, "https://…", Modifier.fillMaxWidth())
+                        Button(onClick = onCiriacoUpdate, enabled = !ciriacoBusy && ciriacoUrl.isNotBlank()) { Text(t("ciriaco_update")) }
+                        if (ciriacoStatus.isNotBlank()) Text(ciriacoStatus, fontSize = 12.sp, color = if (ciriacoStatus.startsWith("✕")) MaterialTheme.colorScheme.error else muted)
                     }
                     card {
                         title(t("check_title"))

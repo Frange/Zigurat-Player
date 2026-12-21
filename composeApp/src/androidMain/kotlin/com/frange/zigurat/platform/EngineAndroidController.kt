@@ -23,7 +23,7 @@ class EngineAndroidController(private val context: Context) {
      * Despierta el motor de Ace Stream en segundo plano mediante un Foreground Service
      * y solicita la sesión de reproducción por HTTP local.
      */
-    suspend fun startSession(contentId: String): Result<StreamInfo> {
+    suspend fun startSession(contentId: String, preferPlain: Boolean = false): Result<StreamInfo> {
         val cleanId = extractContentId(contentId)
         if (cleanId.isBlank()) {
             return Result.failure(Exception("Content ID vacío"))
@@ -39,8 +39,13 @@ class EngineAndroidController(private val context: Context) {
 
                 // 2. HLS session first (enables rewind); if the engine refuses it, the plain MPEG-TS stream,
                 //    the same order the desktop app follows
-                val hls = request(cleanId, "manifest.m3u8")
-                if (hls.isSuccess) hls else request(cleanId, "getstream").let { ts -> if (ts.isSuccess) ts else hls }
+                if (preferPlain) {
+                    val ts = request(cleanId, "getstream")
+                    if (ts.isSuccess) ts else request(cleanId, "manifest.m3u8")
+                } else {
+                    val hls = request(cleanId, "manifest.m3u8")
+                    if (hls.isSuccess) hls else request(cleanId, "getstream").let { ts -> if (ts.isSuccess) ts else hls }
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Error startSession", e)
                 Result.failure(e)

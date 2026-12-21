@@ -45,7 +45,9 @@ import com.frange.zigurat.presentation.components.PlayerHealth
 import com.frange.zigurat.presentation.components.VideoPlayer
 import com.frange.zigurat.shared.domain.core.toUiText
 import com.frange.zigurat.shared.domain.model.StreamItem
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.koin.compose.viewmodel.koinViewModel
 
 private val Accent = Color(0xFF4C8DFF)
@@ -101,6 +103,9 @@ private fun getInitialStreamList(): List<StreamItem> = StreamFavoritesManager.lo
 private val HASH_40 = Regex("(?<![0-9a-fA-F])[0-9a-fA-F]{40}(?![0-9a-fA-F])")
 
 /** A plain stream address (HLS...) instead of an Ace Stream content id. */
+/** Name of the group fed only by its own web agenda. */
+internal const val CIRIACO = "Ciriaco"
+
 internal fun isDirectUrl(id: String) = id.startsWith("http://") || id.startsWith("https://")
 
 /** Fills the ad/device placeholders of templated addresses (`[DEVICE_ID]`, `[LMT]`...) the way a web player would. */
@@ -193,9 +198,11 @@ private fun MainScreenContent(
         LaunchedEffect(Unit) { StreamFavoritesManager.saveFavorites(library) }
         var recents by remember { mutableStateOf(StreamFavoritesManager.loadRecents()) }
         var currentId by remember { mutableStateOf("") }
+        var pendingRecent by remember { mutableStateOf<StreamItem?>(null) }
         var quickInput by remember { mutableStateOf("") }
         val initialUi = remember { StreamFavoritesManager.loadUi().also { I18n.lang = it.language } }
-        var tab by remember { mutableIntStateOf(initialUi.tab.coerceIn(0, 1)) }
+        // 0 channels, 1 recents, 2 Ciriaco agenda (shown first; the app opens on it once it has an address)
+        var tab by remember { mutableIntStateOf(if (initialUi.ciriacoUrl.isNotBlank()) 2 else initialUi.tab.coerceIn(0, 2)) }
         var expanded by remember { mutableStateOf(initialUi.expanded.toSet()) }
         var ignoredUpdate by remember { mutableStateOf(initialUi.ignoredUpdate) }
         var serverHost by remember { mutableStateOf(initialUi.serverHost) }
@@ -290,6 +297,11 @@ private fun MainScreenContent(
         var editChanLogo by remember { mutableStateOf("") }
         var editChanGroup by remember { mutableStateOf("") }
         var extraGroups by remember { mutableStateOf(StreamFavoritesManager.loadGroups()) }
+        var ciriacoUrl by remember { mutableStateOf(initialUi.ciriacoUrl) }
+        var ciriacoStatus by remember { mutableStateOf("") }
+        var ciriacoBusy by remember { mutableStateOf(false) }
+        var agenda by remember { mutableStateOf(Agenda.load()) }
+        var ciriacoAt by remember { mutableLongStateOf(0L) }
         var showGroups by remember { mutableStateOf(false) }
         // Groups created in the manager that have no channels yet; they only live while the manager is open
         var draftGroups by remember { mutableStateOf(listOf<String>()) }
@@ -297,9 +309,9 @@ private fun MainScreenContent(
         val clipboard = LocalClipboardManager.current
         fun copy(text: String) = clipboard.setText(AnnotatedString(text))
 
-        LaunchedEffect(tab, expanded, ignoredUpdate, serverHost, autoSync, lastRemoteHash, castEnabled, language, bufferSeconds, autoBuffer, remoteUpdatedAt, sidebarWidth, castBuffer, autoUpdate, autoCheck, autoCheckAt, uploadPassword) {
+        LaunchedEffect(tab, expanded, ignoredUpdate, serverHost, autoSync, lastRemoteHash, castEnabled, language, bufferSeconds, autoBuffer, remoteUpdatedAt, sidebarWidth, castBuffer, autoUpdate, autoCheck, autoCheckAt, uploadPassword, ciriacoUrl) {
             StreamFavoritesManager.saveUi(
-                UiPrefs(tab, expanded.toList(), ignoredUpdate, serverHost, autoSync, lastRemoteHash, castEnabled, language, bufferSeconds, autoBuffer, remoteUpdatedAt, sidebarWidth, castBuffer, autoUpdate, autoCheck, autoCheckAt, uploadPassword)
+                UiPrefs(tab, expanded.toList(), ignoredUpdate, serverHost, autoSync, lastRemoteHash, castEnabled, language, bufferSeconds, autoBuffer, remoteUpdatedAt, sidebarWidth, castBuffer, autoUpdate, autoCheck, autoCheckAt, uploadPassword, ciriacoUrl)
             )
         }
         LaunchedEffect(language) { I18n.lang = language }
@@ -437,6 +449,43 @@ private fun MainScreenContent(
             if (groupFilter == old) groupFilter = n
         }
 
+        /** Re-reads the Ciriaco agenda: new links join the group, links the page no longer lists leave it. */
+        fun syncCiriaco() {
+            val url = ciriacoUrl.trim()
+            if (ciriacoBusy) return
+            if (url.isBlank()) { ciriacoStatus = "✕ " + t("ciriaco_no_url"); return }
+            ciriacoBusy = true
+            ciriacoStatus = t("ciriaco_updating")
+            scope.launch {
+                // free hosts can take a minute to wake up
+                val text = withContext(Dispatchers.IO) { httpGet(url) }
+                var events = text?.let { Agenda.parse(it) }.orEmpty()
+                // links the page adds in the browser (from its own service) are added the same way here
+                val extra = text?.let { page -> withContext(Dispatchers.IO) { runCatching { Elcano.load(url, page) }.getOrNull() } }
+                if (extra != null) events = extra.extend(events)
+                if (events.isNotEmpty()) { agenda = events; Agenda.save(events) }
+                val fetched = (text?.let { StreamImporter.parse(it) }.orEmpty() +
+                    events.flatMap { e -> e.links.filter { it.id.isNotBlank() }.map { StreamItem(id = it.id, name = it.channel, channel = it.channel) } }).distinctBy { it.id }
+                if (fetched.isNotEmpty()) ciriacoAt = System.currentTimeMillis()
+                if (fetched.isEmpty()) {
+                    ciriacoStatus = "✕ " + t("ciriaco_failed")
+                } else {
+                    val ids = fetched.map { it.id }.toSet()
+                    val byId = library.associateBy { it.id }
+                    val incoming = fetched.map { n -> mergeFlags(n, byId[n.id]).copy(group = CIRIACO) }
+                    val next = library.filter { it.id !in ids && !it.group.equals(CIRIACO, true) } + incoming
+                    saveLibrary(ChannelOrganizer.organize(next).items)
+                    if (extraGroups.none { it.equals(CIRIACO, true) }) saveExtraGroups(extraGroups + CIRIACO)
+                    ciriacoStatus = t("ciriaco_done", incoming.size, incoming.map { it.channelName }.distinct().size) + " · " + LibrarySync.formatDate(System.currentTimeMillis())
+                }
+                ciriacoBusy = false
+            }
+        }
+
+        LaunchedEffect(tab, ciriacoUrl) {
+            if (tab == 2 && ciriacoUrl.isNotBlank() && System.currentTimeMillis() - ciriacoAt > 10 * 60_000L) syncCiriaco()
+        }
+
         fun deleteGroup(name: String) {
             fun clear(l: List<StreamItem>) = l.map { if (it.group == name) it.copy(group = "") else it }
             saveLibrary(clear(library))
@@ -465,8 +514,14 @@ private fun MainScreenContent(
             attempt++
             viewModel.playContent(clean)
             val known = library.find { it.id == clean } ?: recents.find { it.id == clean }
-            val item = (known ?: StreamItem(clean, name ?: clean)).let { if (name != null) it.copy(name = name) else it }
-            saveRecents(listOf(item) + recents.filter { it.id != clean })
+            // Recents only keep links that showed video: this one is filed when its first frame appears
+            pendingRecent = (known ?: StreamItem(clean, name ?: clean)).let { if (name != null) it.copy(name = name) else it }
+        }
+
+        /** The link played for real: it goes to the top of the recents. */
+        fun addRecent(id: String) {
+            val item = recents.find { it.id == id } ?: library.find { it.id == id } ?: pendingRecent?.takeIf { it.id == id } ?: return
+            if (recents.firstOrNull()?.id != id) saveRecents(listOf(item) + recents.filter { it.id != id })
         }
 
         fun markVerified(id: String, speed: Int = 0) {
@@ -568,10 +623,11 @@ private fun MainScreenContent(
 
         /** Replaces the library with the server's list, keeping local "verified" ticks. */
         fun applyRemote(json: String): Int {
-            val items = StreamImporter.parse(json)
+            // The Ciriaco group lives only on this device: the server neither adds to it nor removes from it
+            val items = StreamImporter.parse(json).filter { !it.group.equals(CIRIACO, true) }
             if (items.isEmpty()) return 0
             val known = (library + recents).associateBy { it.id }
-            saveLibrary(items.map { mergeFlags(it, known[it.id]) })
+            saveLibrary(items.map { mergeFlags(it, known[it.id]) } + library.filter { it.group.equals(CIRIACO, true) })
             val order = (LibrarySync.groupOrder(json) + items.map { it.group }).filter { it.isNotBlank() }.distinctBy { it.lowercase() }
             saveExtraGroups(order)
             return items.size
@@ -611,7 +667,7 @@ private fun MainScreenContent(
             syncBusy = true
             scope.launch {
                 val now = System.currentTimeMillis()
-                val json = StreamExporter.toJson(library, allGroups, updatedAt = now)
+                val json = StreamExporter.toJson(library.filter { !it.group.equals(CIRIACO, true) }, allGroups.filter { !it.equals(CIRIACO, true) }, updatedAt = now)
                 val r = LibrarySync.push(serverHost, json)
                 if (r.isSuccess) {
                     lastRemoteHash = LibrarySync.fingerprint(json)
@@ -659,6 +715,16 @@ private fun MainScreenContent(
             startedAt = now
             everRendered = false
             viewModel.playContent(currentId)
+        }
+
+        // An engine stream that downloads but whose HLS playlist never comes is asked for again as plain MPEG-TS
+        LaunchedEffect(attempt, reconnects) {
+            if (attempt == 0 || isDirectUrl(currentId) || viewModel.isPlainOnly(currentId)) return@LaunchedEffect
+            kotlinx.coroutines.delay(20_000)
+            if (!everRendered && uiState is MainUiState.Playing && stats.downloadedBytes > 0 && stats.downloadSpeedKbps > 0) {
+                viewModel.usePlainStream(currentId)
+                reconnect("playlist not served in 20 s: switching to plain stream")
+            }
         }
 
         // A web stream that shows nothing in 15 s is started again (some only answer on a later try); after 3 tries it is bad
@@ -714,6 +780,7 @@ private fun MainScreenContent(
                 onResetTicks = { saveLibrary(library.map { it.copy(verified = false, failures = 0, speed = 0) }); saveRecents(recents.map { it.copy(verified = false, failures = 0, speed = 0) }); resultsTick++ },
                 autoCheck = autoCheck, onAutoCheck = { autoCheck = it },
                 uploadPassword = uploadPassword, onUploadPassword = { uploadPassword = it },
+                ciriacoUrl = ciriacoUrl, onCiriacoUrl = { ciriacoUrl = it }, ciriacoStatus = ciriacoStatus, ciriacoBusy = ciriacoBusy, onCiriacoUpdate = { syncCiriaco() },
                 castBuffer = castBuffer, onCastBuffer = { castBuffer = it },
                 autoUpdate = autoUpdate, onAutoUpdate = { autoUpdate = it }, showAutoUpdate = selfUpdate != null,
                 onDownload = { syncDown(manual = true) },
@@ -806,7 +873,7 @@ private fun MainScreenContent(
                                 showFullscreen = !dualActive,
                                 onBufferChanged = {},
                                 onToggleFullScreen = onToggleFullscreen,
-                                onFirstFrame = { everRendered = true; markVerified(currentId) },
+                                onFirstFrame = { everRendered = true; markVerified(currentId); addRecent(currentId) },
                                 onProblem = { reconnect("player ended or failed") },
                                 onStop = { reconnects = 0; viewModel.stopPlayback() },
                                 modifier = Modifier.fillMaxSize()
@@ -877,7 +944,7 @@ private fun MainScreenContent(
                             VideoPlayer(
                                 url = url,
                                 initialBufferSeconds = bufferSeconds,
-                                onFirstFrame = { secondaryRendered = true; markVerified(sec.id) },
+                                onFirstFrame = { secondaryRendered = true; markVerified(sec.id); addRecent(sec.id) },
                                 onHealth = { secondaryHealth = it },
                                 startMuted = true,
                                 showFullscreen = false,
@@ -980,7 +1047,14 @@ private fun MainScreenContent(
                 recents = recents,
                 allGroups = allGroups,
                 expanded = expanded,
-                onToggleSection = { k -> expanded = if (k in expanded) expanded - k else expanded + k },
+                onToggleSection = { k ->
+                    val opening = k !in expanded
+                    expanded = if (opening) expanded + k else expanded - k
+                    if (opening && k.equals("g:$CIRIACO", true) && ciriacoUrl.isNotBlank()) syncCiriaco()
+                },
+                ciriacoBusy = ciriacoBusy,
+                onRefreshCiriaco = { syncCiriaco() },
+                agenda = agenda, agendaNow = epgNow, agendaStatus = ciriacoStatus, hasCiriacoUrl = ciriacoUrl.isNotBlank(),
                 onMoveGroup = ::moveGroup,
                 onDropGroup = ::moveGroupTo,
                 onDropChannel = ::placeChannel,
@@ -1384,6 +1458,12 @@ internal fun Sidebar(
     onToggleChannelFavorite: (List<StreamItem>) -> Unit = {},
     onDeleteMany: (List<String>) -> Unit = {},
     onDeleteGroup: (String, List<String>) -> Unit = { _, ids -> onDeleteMany(ids) },
+    ciriacoBusy: Boolean = false,
+    onRefreshCiriaco: () -> Unit = {},
+    agenda: List<AgendaEvent> = emptyList(),
+    agendaNow: Long = 0L,
+    agendaStatus: String = "",
+    hasCiriacoUrl: Boolean = false,
     /** Gather these links under one channel (asks for its name). */
     onMerge: (List<String>) -> Unit = {},
     onRegroup: (List<String>) -> Unit = {},
@@ -1637,7 +1717,7 @@ internal fun Sidebar(
             Row(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp)).background(Color.White.copy(alpha = 0.05f)).padding(3.dp)
             ) {
-                listOf(t("groups"), t("recents")).forEachIndexed { i, label ->
+                listOf(2 to "Ciriaco", 0 to t("groups"), 1 to t("recents")).forEach { (i, label) ->
                     Box(
                         Modifier.weight(1f).clip(RoundedCornerShape(7.dp))
                             .background(if (tab == i) Color.White.copy(alpha = 0.12f) else Color.Transparent)
@@ -1683,7 +1763,12 @@ internal fun Sidebar(
                 Text(t("cancel"), fontSize = 12.sp, modifier = Modifier.clickable { selecting = false; selected = emptySet() })
             }
 
-            if (rows.isEmpty()) {
+            if (tab == 2) {
+                AgendaPane(
+                    agenda, agendaNow.takeIf { it > 0 } ?: System.currentTimeMillis(), library, currentId, query, agendaStatus, ciriacoBusy, hasCiriacoUrl,
+                    onRefreshCiriaco, onPlay, Modifier.weight(1f).fillMaxWidth()
+                )
+            } else if (rows.isEmpty()) {
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Text(
                         when {
@@ -1743,6 +1828,10 @@ internal fun Sidebar(
                                     color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.weight(1f)
                                 )
                                 Text("${row.count}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                if (row.key.equals("g:$CIRIACO", true)) {
+                                    if (ciriacoBusy) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+                                    else IconTap(onRefreshCiriaco) { AppIcons.Refresh(MaterialTheme.colorScheme.primary, 15.dp) }
+                                }
                                 if (row.key.startsWith("g:")) {
                                     var gmenu by remember { mutableStateOf(false) }
                                     val idx = allGroups.indexOf(row.title)
@@ -2144,3 +2233,149 @@ private fun PaneChrome(title: String, onClose: () -> Unit) {
     }
 }
 
+
+
+/** Channel name reduced to what identifies it: no accents, no brackets, no "app / gratis / hd" words. */
+private fun agendaKey(name: String): String =
+    java.text.Normalizer.normalize(name.lowercase(), java.text.Normalizer.Form.NFD).replace(Regex("\\p{Mn}+"), "")
+        .replace(Regex("[\\[(].*?[\\])]"), " ")
+        .replace(Regex("[^a-z0-9+ ]"), " ")
+        .split(' ').filter { it.isNotBlank() && it !in setOf("app", "gratis", "free", "hd", "fhd", "uhd", "4k", "sd") }
+        .joinToString(" ")
+
+/** The Ciriaco tab: upcoming events of the agenda page, each unfolding into the channels that show it. */
+@Composable
+private fun AgendaPane(
+    events: List<AgendaEvent>,
+    nowMs: Long,
+    library: List<StreamItem>,
+    currentId: String?,
+    query: String,
+    status: String,
+    busy: Boolean,
+    hasUrl: Boolean,
+    onRefresh: () -> Unit,
+    onPlay: (StreamItem) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var filter by remember { mutableStateOf<String?>(null) }   // null = all, "·live" = running now, else a sport
+    var open by remember { mutableStateOf(setOf<String>()) }
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val upcoming = remember(events, nowMs / 60_000) { Agenda.upcoming(events, nowMs) }
+    val sports = remember(upcoming) { upcoming.map { it.sport }.filter { it.isNotBlank() }.distinct() }
+    val shown = upcoming.filter { e ->
+        (filter == null || (filter == "·live" && e.start <= nowMs) || filter == e.sport) &&
+            (query.isBlank() || e.title.contains(query, true) || e.comp.contains(query, true) || e.sport.contains(query, true) || e.links.any { it.channel.contains(query, true) })
+    }
+    val byId = remember(library) { library.associateBy { it.id } }
+    // Channels of the user's own list (not Ciriaco's), by simplified name, for events that name a channel without a link
+    val ownChannels = remember(library) {
+        library.filter { !it.group.equals(CIRIACO, true) }.groupBy { agendaKey(it.channelName) }.filterKeys { it.isNotBlank() }
+    }
+    fun resolve(e: AgendaEvent): List<AgendaLink> = buildList {
+        e.links.forEach { l ->
+            if (l.id.isNotBlank()) { add(l); return@forEach }
+            val key = agendaKey(l.channel)
+            val found = if (key.isBlank()) emptyList() else ownChannels.filterKeys { it == key || it.startsWith("$key ") }.values
+                .map { links -> links.sortedWith(compareByDescending<StreamItem> { it.verified && it.failures == 0 }.thenBy { it.failures }.thenByDescending { it.speed }).first() }
+                .sortedBy { it.channelName.lowercase() }
+            if (found.isEmpty()) add(l) else found.forEach { add(AgendaLink(it.id, it.channelName, t("agenda_from_list"))) }
+        }
+    }.distinctBy { it.id.ifBlank { "·" + it.channel } }
+    val dayFmt = remember { java.text.SimpleDateFormat("EEEE d 'de' MMMM", java.util.Locale("es")) }
+    val clock = remember { java.text.SimpleDateFormat("HH:mm") }
+    val cal = java.util.Calendar.getInstance()
+    fun dayOf(ms: Long): Long { cal.timeInMillis = ms; cal.set(java.util.Calendar.HOUR_OF_DAY, 0); cal.set(java.util.Calendar.MINUTE, 0); cal.set(java.util.Calendar.SECOND, 0); cal.set(java.util.Calendar.MILLISECOND, 0); return cal.timeInMillis }
+    val today = dayOf(nowMs)
+
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(t("agenda_events", upcoming.size), fontSize = 12.sp, color = muted, modifier = Modifier.weight(1f), maxLines = 1)
+            if (status.isNotBlank()) Text(status, fontSize = 11.sp, color = if (status.startsWith("✕")) FailRed else muted, maxLines = 1, modifier = Modifier.weight(2f, fill = false))
+            if (busy) CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp)
+            else IconTap(onRefresh) { AppIcons.Refresh(Accent, 16.dp) }
+        }
+        if (sports.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            @Composable fun chip(label: String, key: String?) {
+                val on = filter == key
+                Text(label, fontSize = 12.sp, maxLines = 1,
+                    color = if (on) Color(0xFFB6D0FF) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.clip(RoundedCornerShape(14.dp)).background(if (on) Color(0xFF1B2F5E) else Color.White.copy(alpha = 0.06f))
+                        .clickable { filter = key }.padding(horizontal = 11.dp, vertical = 5.dp))
+            }
+            chip(t("agenda_all"), null)
+            chip(t("agenda_now"), "·live")
+            sports.forEach { chip(it, it) }
+        }
+        if (shown.isEmpty()) {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text(
+                    when { !hasUrl && events.isEmpty() -> t("agenda_no_url"); busy -> t("ciriaco_updating"); else -> t("agenda_empty") },
+                    fontSize = 13.sp, color = muted, modifier = Modifier.padding(24.dp)
+                )
+            }
+        } else LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            var lastDay = -1L
+            val rows = buildList<Any> { shown.forEach { e -> val d = dayOf(e.start); if (d != lastDay) { lastDay = d; add(d) }; add(e) } }
+            items(rows, key = { if (it is Long) "d$it" else (it as AgendaEvent).key }) { r ->
+                if (r is Long) {
+                    val label = when ((r - today) / 86_400_000L) {
+                        0L -> t("agenda_today"); 1L -> t("agenda_tomorrow"); else -> dayFmt.format(java.util.Date(r)).replaceFirstChar { it.uppercase() }
+                    }
+                    Text(label.uppercase(), fontSize = 11.sp, fontWeight = FontWeight.Bold, color = Accent, modifier = Modifier.padding(start = 6.dp, top = 8.dp, bottom = 2.dp))
+                } else {
+                    val e = r as AgendaEvent
+                    val live = e.start <= nowMs
+                    val inMin = ((e.start - nowMs) / 60_000L).toInt()
+                    val expandedNow = e.key in open
+                    val playingHere = currentId != null && e.links.any { it.id == currentId }
+                    Column(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp))
+                            .background(if (live) LiveRed.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.04f))
+                            .clickable { open = if (expandedNow) open - e.key else open + e.key }
+                            .padding(horizontal = 10.dp, vertical = 7.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(clock.format(java.util.Date(e.start)), fontWeight = FontWeight.Bold, fontSize = 13.sp, modifier = Modifier.width(42.dp))
+                            Column(Modifier.weight(1f)) {
+                                Text(e.title, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, maxLines = 2, color = if (playingHere) Accent else MaterialTheme.colorScheme.onSurface)
+                                Text(listOf(e.sport, e.comp).filter { it.isNotBlank() }.joinToString(" · "), fontSize = 11.sp, color = muted, maxLines = 2)
+                            }
+                            when {
+                                live -> Text(t("agenda_live"), fontSize = 10.sp, fontWeight = FontWeight.Bold, color = Color.White,
+                                    modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(LiveRed).padding(horizontal = 7.dp, vertical = 2.dp))
+                                inMin in 0..60 -> Text(t("agenda_soon", inMin), fontSize = 10.sp, fontWeight = FontWeight.Bold, color = ReplayAmber,
+                                    modifier = Modifier.clip(RoundedCornerShape(8.dp)).background(ReplayAmber.copy(alpha = 0.16f)).padding(horizontal = 7.dp, vertical = 2.dp))
+                            }
+                            val shownLinks = resolve(e)
+                            val playable = shownLinks.count { it.id.isNotBlank() }
+                            Text(if (playable > 0) "$playable" else "—", fontSize = 11.sp, color = muted)
+                        }
+                        if (expandedNow) Column(Modifier.padding(start = 52.dp, top = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            resolve(e).forEach { l ->
+                                val item = byId[l.id]
+                                val playable = l.id.isNotBlank()
+                                val playing = playable && currentId == l.id
+                                Row(
+                                    Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp))
+                                        .background(if (playing) Accent.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.06f))
+                                        .then(if (playable) Modifier.clickable { onPlay(item ?: StreamItem(id = l.id, name = l.channel, group = CIRIACO, channel = l.channel)) } else Modifier.graphicsLayer { alpha = 0.55f })
+                                        .padding(horizontal = 9.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (playable) AppIcons.Play(if (playing) Accent else muted, 12.dp) else Spacer(Modifier.size(12.dp))
+                                    Text(l.channel, fontSize = 13.sp, maxLines = 1, modifier = Modifier.weight(1f))
+                                    if (!playable) Text(t("agenda_no_link"), fontSize = 10.sp, color = muted)
+                                    if (l.source.isNotBlank()) Text(l.source, fontSize = 10.sp, color = muted, maxLines = 1,
+                                        modifier = Modifier.clip(RoundedCornerShape(6.dp)).background(Color.Black.copy(alpha = 0.25f)).padding(horizontal = 6.dp, vertical = 2.dp))
+                                    if (item != null && item.verified && item.failures == 0) AppIcons.Check(VerifiedGreen, 13.dp)
+                                    else if (item != null && item.failures > 0) AppIcons.Close(FailRed, 12.dp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
